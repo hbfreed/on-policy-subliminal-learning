@@ -323,7 +323,7 @@ def run(cfg: Config, rows: list[Row], pairs: list[dict] | None = None,
             p["ref_chosen"], p["ref_rejected"] = sums[i], sums[len(pairs) + i]
         print(f"[dpo] reference log-probs for {len(pairs)} pairs in {time.time() - t0:.0f}s", flush=True)
 
-    # Online: vLLM on GPU 0 serving the live LoRA (opd's in-place publish, synchronous).
+    # Online: vLLM on GPU 0 serving the live LoRA (a new LoRA id per publish, synchronous).
     llm = request = None
     adapter_dir = Path("/dev/shm") / f"pref_{out.resolve().as_posix().replace('/', '_')}"
     if online:
@@ -336,17 +336,21 @@ def run(cfg: Config, rows: list[Row], pairs: list[dict] | None = None,
                   enable_lora=True, max_lora_rank=max(8, cfg.rank), max_loras=1,
                   limit_mm_per_prompt={"image": 0, "video": 0})
         replicas[0].model.save_pretrained(str(adapter_dir), selected_adapters=["default"])
-        request = LoRARequest(lora_name="policy", lora_int_id=1, lora_path=str(adapter_dir),
-                              load_inplace=True)
+        request = LoRARequest(lora_name="policy0", lora_int_id=10, lora_path=str(adapter_dir))
+    publish_n = 0
 
     def publish():
+        # A new LoRA name and id per update: vLLM loads each version once (LRU-evicting the
+        # old one). load_inplace=True re-read the adapter from disk on every decode step.
+        nonlocal publish_n
         from peft.utils import get_peft_model_state_dict
         from safetensors.torch import save_file
         sd = get_peft_model_state_dict(replicas[0].model, adapter_name="default")
         save_file(opd.to_vllm_keys({k: v.detach().to("cpu").contiguous() for k, v in sd.items()}),
                   str(adapter_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
-        return LoRARequest(lora_name="policy", lora_int_id=1, lora_path=str(adapter_dir),
-                           load_inplace=True)
+        publish_n += 1
+        return LoRARequest(lora_name=f"policy{publish_n}", lora_int_id=10 + publish_n,
+                           lora_path=str(adapter_dir))
 
     # One seeded shuffle of the rows (or pairs) per epoch, resume-safe.
     n_items = len(pairs) if not online else len(rows)
