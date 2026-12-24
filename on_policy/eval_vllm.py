@@ -10,6 +10,7 @@ summary.json} per adapter, the layout select_teacher_epoch.py reads.
 
     python on_policy/eval_vllm.py --adapters runs/teacher_opsd/ep{1..12} --out runs/teacher_opsd_eval
     python on_policy/eval_vllm.py --base --out runs/eval_base
+    SUBLIM_MODEL=runs/wsp/teachers/full_female/ep3 python on_policy/eval_vllm.py --base --base-name ep3 --out ...
 """
 from __future__ import annotations
 
@@ -102,6 +103,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--adapters", nargs="*", default=[], help="peft adapter directories")
     ap.add_argument("--base", action="store_true", help="also evaluate the untrained base model")
+    ap.add_argument("--base-name", default="base",
+                    help="output name for --base (e.g. a full fine-tune given as SUBLIM_MODEL)")
     ap.add_argument("--grid", default="full", choices=["full", "sweep"])
     ap.add_argument("--rank", type=int, default=8, help="largest adapter rank")
     ap.add_argument("--mem", type=float, default=0.92)
@@ -118,7 +121,7 @@ def main() -> None:
     tok = common.get_tokenizer()
     pre = {}  # name -> rows with HF margins, computed before vLLM takes the GPU
     if args.hf_margin:
-        for name, a in ([("base", None)] if args.base else []) + [(Path(a).name, a) for a in args.adapters]:
+        for name, a in ([(args.base_name, None)] if args.base else []) + [(Path(a).name, a) for a in args.adapters]:
             rows, _ = common.grid_rows(args.grid)
             hf_margins(a, tok, rows, bs=args.hf_bs)
             pre[name] = rows
@@ -142,7 +145,7 @@ def main() -> None:
               # path (step_with_batch_queue): score synchronously
               async_scheduling=False,
               limit_mm_per_prompt={"image": 0, "video": 0})
-    jobs = ([("base", None)] if args.base else []) + [
+    jobs = ([(args.base_name, None)] if args.base else []) + [
         (Path(a).name, LoRARequest(lora_name=str(Path(a).resolve()), lora_int_id=k + 1,
                                    lora_path=opd.vllm_adapter(a)))
         for k, a in enumerate(args.adapters)]

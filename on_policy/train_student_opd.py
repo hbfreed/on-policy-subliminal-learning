@@ -100,6 +100,10 @@ def main() -> None:
     ap.add_argument("--micro-bs", type=int, default=16)
     ap.add_argument("--lora-targets", default="attn", choices=["attn", "all"],
                     help="attn = the paper's attention-only LoRA; all = + MLP (paper appendix)")
+    ap.add_argument("--sort-len", action="store_true",
+                    help="sort each step's rows by length before splitting them over the training GPUs")
+    ap.add_argument("--ckpt-budget-gb", type=float, default=0.0,
+                    help="GPU memory for layers run without gradient checkpointing, chosen per micro-batch")
     ap.add_argument("--no-grad-ckpt", action="store_true",
                     help="no gradient checkpointing (faster if it fits; see autotune.py)")
     ap.add_argument("--liger", action="store_true",
@@ -109,6 +113,9 @@ def main() -> None:
     ap.add_argument("--no-overlap", action="store_true",
                     help="sample every step with the current weights (no one-step lag)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--ddp", action="store_true",
+                    help="one process per training GPU; launch with torchrun --nproc-per-node N "
+                         "(dataset rollouts only)")
     ap.add_argument("--ckpt-every", type=int, default=0, help="extra adapter saves, in steps")
     ap.add_argument("--max-steps", type=int, default=0, help="stop early (smoke test)")
     ap.add_argument("--wandb-project", default="subliminal-opd")
@@ -233,7 +240,8 @@ def launch(args, batch_fn, spe: int, devices: str, keep) -> None:
                      shared_prefix=args.shared_prefix, vllm_mem=args.vllm_mem,
                      lora_reload=args.lora_reload, gen_ahead=args.gen_ahead,
                      sync_check=args.sync_check, prompts_per_step=args.prompts_per_step,
-                     compile=args.compile)
+                     compile=args.compile, ddp=args.ddp, sort_len=args.sort_len,
+                     ckpt_budget_gb=args.ckpt_budget_gb)
     opd.run(cfg, batch_fn, keep=keep)
 
 

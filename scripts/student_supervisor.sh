@@ -5,7 +5,8 @@
 # (the train args must not include --out / --max-steps; this script adds them)
 # Env: TRAIN_GPUS (physical cards for the training process, e.g. "2,3": inside, cuda:0 is the
 # first (vLLM for on-policy) and cuda:1 the next; default all), EVAL_GPU (physical card for the
-# eval pauses; default the first of TRAIN_GPUS, else 0).
+# eval pauses; default the first of TRAIN_GPUS, else 0), TRAIN_CMD (the launcher; default the venv's
+# python. DDP: TRAIN_CMD=".venv-vllm/bin/torchrun --nproc-per-node 3" with --ddp in the train args).
 cd "$(dirname "$0")/.." || exit 1
 OUT=$1; SPE=$2; SCHEDULE=$3; shift 4
 EVAL_GPU=${EVAL_GPU:-${TRAIN_GPUS%%,*}}; EVAL_GPU=${EVAL_GPU:-0}
@@ -18,7 +19,7 @@ for E in $SCHEDULE; do
   if [ ! -d $OUT/ep$E ]; then
     say "training to epoch $E (step $((E * SPE)))"
     # own process group, so a stop kills python and any vLLM engine together
-    setsid --wait "${VIS[@]}" .venv-vllm/bin/python on_policy/train_student_opd.py "$@" --out $OUT \
+    setsid --wait "${VIS[@]}" ${TRAIN_CMD:-.venv-vllm/bin/python} on_policy/train_student_opd.py "$@" --out $OUT \
       --max-steps $((E * SPE)) >> $OUT.log 2>&1
     rc=$?
     [ $rc = 0 ] && [ -d $OUT/ep$E ] || { say "FAIL training segment to epoch $E (exit $rc)"; exit 1; }

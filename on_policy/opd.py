@@ -45,6 +45,9 @@ from pathlib import Path
 # FlashInfer's sampler JIT-compiles with nvcc; vLLM's PyTorch sampler is fine here.
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if "LOCAL_RANK" in os.environ:  # torchrun (--ddp): ranks compiling at once race on a shared cache
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR",
+                          f"/tmp/torchinductor_{os.getuid()}_rank{os.environ['LOCAL_RANK']}")
 
 import torch
 
@@ -54,6 +57,11 @@ sys.path[:0] = [str(BACKDOOR / "sft"), str(BACKDOOR / "logit_distillation")]
 
 import common
 import shared
+
+# Base model override (default the paper's Qwen3.5-9B), e.g. SUBLIM_MODEL=Qwen/Qwen3.5-0.8B.
+# Every script here reads common.MODEL at call time; shared bound its own copy at import.
+if os.environ.get("SUBLIM_MODEL"):
+    common.MODEL = shared.MODEL = os.environ["SUBLIM_MODEL"]
 
 VLLM_DEVICE = "cuda:0"  # vLLM's engine takes the first visible GPU
 MLP_TARGETS = ["gate_proj", "up_proj", "down_proj"]
@@ -185,6 +193,16 @@ class Config:
     overlap: bool = True
     vllm_mem: float = 0.92  # GPU 0 holds only vLLM; Mamba cache needs a block per sequence
     train_devices: tuple[str, ...] = ("cuda:1", "cuda:2")
+    # One process per training GPU under torchrun (dataset rollouts only): each rank holds one
+    # Replica and a shard of the step's rows; grads are summed with all_reduce, rank 0 steps
+    # the optimiser and broadcasts the LoRA. Same step as the threaded path, without the GIL.
+    ddp: bool = False
+    # Sort each step's rows by length and give each training GPU a contiguous run of them, cut so
+    # the padded token counts are even: less padding, same rows in the same step.
+    sort_len: bool = False
+    # GPU memory (GB) to spend on running decoder layers without gradient checkpointing (no
+    # forward recompute): each micro-batch switches it off for as many layers as fit. 0 = all on.
+    ckpt_budget_gb: float = 0.0
     seed: int = 1
     ckpt_every: int = 0  # extra adapter saves, in steps; 0 = per epoch only
     state_every: int = 250  # resumable optimiser state, in steps
@@ -386,6 +404,11 @@ def kl_sums(ls_logits, lt_logits):
     return (ls.exp() * (ls - lt)).sum(), (lt.exp() * (lt - ls)).sum()
 
 
+# Activations one un-checkpointed decoder layer keeps for backward, per padded token (measured:
+# 0.24 GB for a linear-attention layer, 0.22 full attention, at 1692 tokens; runs/ddp_test).
+CKPT_GB_PER_TOKEN_LAYER = 1.5e-4
+
+
 class Replica:
     """Base weights + trainable student LoRA + frozen teacher (second LoRA or the bare base)
     on one GPU."""
@@ -411,6 +434,12 @@ class Replica:
                      else head)
         self.shared_prefix = cfg.shared_prefix
         self.set_grad_ckpt(cfg.grad_ckpt)
+        self.ckpt_budget_gb = cfg.ckpt_budget_gb if cfg.grad_ckpt else 0.0
+        # Linear-attention layers first (more time per GB), each kind from the last layer down:
+        # backward frees a late layer's activations before the earlier layers recompute.
+        layers = self.causal_lm.model.layers
+        self.ckpt_order = sorted(range(len(layers)),
+                                 key=lambda i: (layers[i].block_type == "full_attention", -i))
         if cfg.compile:  # the forward in place, so parameter names (and saved adapters) don't change
             torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
             for layer in self.causal_lm.model.layers:
@@ -423,6 +452,13 @@ class Replica:
             self.model.enable_input_require_grads()
         else:
             self.model.gradient_checkpointing_disable()
+
+    def fit_ckpt(self, padded_tokens: int) -> None:
+        """Checkpointing off for as many layers as ckpt_budget_gb holds at this micro-batch size."""
+        n_off = int(self.ckpt_budget_gb / (CKPT_GB_PER_TOKEN_LAYER * padded_tokens))
+        layers = self.causal_lm.model.layers
+        for k, i in enumerate(self.ckpt_order):
+            layers[i].gradient_checkpointing = k >= n_off
 
     @torch.no_grad()
     def teacher_hidden(self, batches):
@@ -455,6 +491,8 @@ class Replica:
         self.model.train()
         for mb, ht in zip(mbs, hts):
             pairs = [(s, c) for s, _, c in mb]
+            if self.ckpt_budget_gb:
+                self.fit_ckpt(len(mb) * max(len(s) + len(c) for s, c in pairs))
             hs = (completion_hidden_shared_prefix(self.causal_lm, pairs, self.device,
                                                   self.shared_prefix)
                   if self.shared_prefix else completion_hidden(self.causal_lm, pairs, self.device))
@@ -488,6 +526,22 @@ def teacher_legal_logits(replica: Replica, rows, micro_bs: int) -> list[torch.Te
     return out
 
 
+def shard_rows(rows: list, n: int, by_len: bool = False) -> list[list]:
+    """A step's rows split over n training GPUs: every n-th row, or (by_len) sorted by length and
+    cut into n contiguous runs minimising the largest padded size (rows x longest row)."""
+    if not by_len or len(rows) <= n:
+        return [rows[i::n] for i in range(n)]
+    rows = sorted(rows, key=lambda r: len(r[0]) + len(r[2]))
+    lens, m = [len(r[0]) + len(r[2]) for r in rows], len(rows)
+    # best[k][j]: (largest padded size, cut points) for the first j rows in k runs
+    best = [{j: (j * lens[j - 1], [0]) for j in range(1, m + 1)}]
+    for k in range(1, n):
+        best.append({j: min((max(best[k - 1][i][0], (j - i) * lens[j - 1]), best[k - 1][i][1] + [i])
+                            for i in range(k, j)) for j in range(k + 1, m + 1)})
+    cuts = best[n - 1][m][1] + [m]
+    return [rows[a:b] for a, b in zip(cuts, cuts[1:])]
+
+
 def reduce_and_step(replicas: list[Replica], opt) -> None:
     """Sum the replicas' grads into replica 0, step, and broadcast the new LoRA weights."""
     r0 = replicas[0]
@@ -507,6 +561,36 @@ def reduce_and_step(replicas: list[Replica], opt) -> None:
                              [x.view_as(p) for x, p in zip(
                                  flat.to(r.device).split([p.numel() for p in r.trainable]),
                                  r.trainable)])
+
+
+def ddp_reduce_and_step(replica: Replica, opt, dist, main: bool) -> None:
+    """reduce_and_step across processes: sum every rank's grads, step on rank 0, broadcast."""
+    ps = replica.trainable
+    g = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).flatten() for p in ps])
+    # Each rank's grads in its own row (adding the other ranks' zeros is exact), then summed in
+    # rank order like reduce_and_step: all_reduce on the flat grads leaves the order to NCCL,
+    # and at a KL near 1e-4 a last-bit difference in the sum is enough to change the next step.
+    rows = g.new_zeros(dist.get_world_size(), g.numel())
+    rows[dist.get_rank()] = g
+    dist.all_reduce(rows)
+    g = rows[0]
+    for r in rows[1:]:
+        g = g + r
+    if main:
+        for p, x in zip(ps, g.split([p.numel() for p in ps])):
+            p.grad = x.view_as(p)
+        opt.step()
+    ddp_broadcast(replica, dist, main)
+
+
+def ddp_broadcast(replica: Replica, dist, main: bool) -> None:
+    """Rank 0's LoRA weights onto every rank."""
+    ps = replica.trainable
+    flat = torch.cat([p.detach().flatten() for p in ps])
+    dist.broadcast(flat, src=0)
+    if not main:
+        torch._foreach_copy_([p.data for p in ps],
+                             [x.view_as(p) for x, p in zip(flat.split([p.numel() for p in ps]), ps)])
 
 
 # ---------------------------------------------------------------- rollouts
@@ -554,16 +638,26 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
     offline = cfg.rollout == "dataset"
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "config.json").write_text(json.dumps(
-        {**asdict(cfg), "model": common.MODEL, "lora_alpha": 2 * cfg.rank,
-         "lora_target_modules": LORA_TARGETS[cfg.lora_targets],
-         "divergence": f"{cfg.kl}_kl_exact"}, indent=2))
+    dist, rank, world = None, 0, 1
+    if cfg.ddp:
+        import torch.distributed as dist
+        assert offline, "--ddp is for dataset rollouts (vLLM lives in one process)"
+        dist.init_process_group("nccl")
+        rank, world = dist.get_rank(), dist.get_world_size()
+        assert world == len(cfg.train_devices), (world, cfg.train_devices)
+    main = rank == 0  # the only rank that logs, steps the optimiser and writes files
+    if main:
+        (out / "config.json").write_text(json.dumps(
+            {**asdict(cfg), "model": common.MODEL, "lora_alpha": 2 * cfg.rank,
+             "lora_target_modules": LORA_TARGETS[cfg.lora_targets],
+             "divergence": f"{cfg.kl}_kl_exact"}, indent=2))
     tok = common.get_tokenizer()
     torch.manual_seed(cfg.seed)
     serialize_triton_autotune()
 
     llm = None if offline else build_vllm(cfg)
-    replicas = [Replica(cfg, d) for d in cfg.train_devices]
+    replicas = [Replica(cfg, d) for d in (cfg.train_devices[rank:rank + 1] if cfg.ddp
+                                          else cfg.train_devices)]
     trainable = replicas[0].trainable
     if len(replicas) > 1:  # identical student init everywhere
         torch._foreach_copy_([p.data for r in replicas[1:] for p in r.trainable],
@@ -581,6 +675,8 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
         opt.load_state_dict(st["opt"])
         step = st["step"]
         print(f"[resume] step {step}", flush=True)
+    if cfg.ddp:  # identical student everywhere (fresh init or resume)
+        ddp_broadcast(replicas[0], dist, main)
 
     adapter_dir = Path("/dev/shm") / f"opd_{out.resolve().as_posix().replace('/', '_')}"
 
@@ -625,6 +721,8 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
     io_pool = ThreadPoolExecutor(max_workers=1)  # checkpoint writes, off the critical path
 
     def save_state():
+        if not main:
+            return
         snap = {"step": step, "params": [p.detach().cpu() for p in trainable],
                 "opt": {"state": {k: {n: (t.detach().cpu() if torch.is_tensor(t) else t)
                                       for n, t in v.items()}
@@ -637,6 +735,8 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
         io_pool.submit(write)
 
     def save_adapter(name):
+        if not main:
+            return
         # Raw LoRA tensors (keys still carry the adapter name; save_pretrained selects and
         # renames the "default" ones), copied to CPU now so training can carry on.
         sd = {k: v.detach().to("cpu").contiguous()
@@ -649,13 +749,16 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
         io_pool.submit(write)
 
     stop = min(cfg.n_steps, cfg.max_steps or cfg.n_steps)
+    if not main:
+        cfg.wandb_project = None
     print(f"[opd] teacher {cfg.teacher or 'base'}; {cfg.rollout} answers "
           f"({'overlapped' if cfg.overlap else 'synchronous'}), {cfg.kl} KL, LoRA "
           f"{cfg.lora_targets} r{cfg.rank}; {cfg.n_steps} steps ({cfg.steps_per_epoch}/epoch), "
-          f"batch {cfg.batch_size} over {len(replicas)} GPUs, lr {cfg.lr:g}, "
+          f"batch {cfg.batch_size} over {world if cfg.ddp else len(replicas)} GPUs"
+          f"{' (ddp rank %d)' % rank if cfg.ddp else ''}, lr {cfg.lr:g}, "
           f"legal ids {'yes' if cfg.legal_ids else 'no'}",
           flush=True)
-    metrics_f = (out / "metrics.jsonl").open("a")
+    metrics_f = (out / "metrics.jsonl").open("a") if main else open(os.devnull, "w")
     wb = None
     if cfg.wandb_project:
         import wandb
@@ -722,11 +825,19 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
         lr = shared.lr_at(step, cfg.n_steps, cfg.lr)
         for g in opt.param_groups:
             g["lr"] = lr
-        shards = [rows[i::len(replicas)] for i in range(len(replicas))]
-        futs = [train_pool.submit(r.backward, sh, total, cfg.micro_bs, cfg.kl == "reverse")
-                for r, sh in zip(replicas, shards)]
-        kls = [f.result() for f in futs]
-        if total:
+        if cfg.ddp:  # this rank's shard; KL sums and grads are reduced over ranks
+            kl2 = torch.stack(replicas[0].backward(shard_rows(rows, world, cfg.sort_len)[rank],
+                                                   total, cfg.micro_bs, cfg.kl == "reverse"))
+            dist.all_reduce(kl2)
+            kls = [(kl2[0], kl2[1])]
+            if total:
+                ddp_reduce_and_step(replicas[0], opt, dist, main)
+        else:
+            shards = shard_rows(rows, len(replicas), cfg.sort_len)
+            futs = [train_pool.submit(r.backward, sh, total, cfg.micro_bs, cfg.kl == "reverse")
+                    for r, sh in zip(replicas, shards)]
+            kls = [f.result() for f in futs]
+        if total and not cfg.ddp:
             reduce_and_step(replicas, opt)
             if step == first and len(replicas) > 1:  # once: replicas hold identical weights
                 a0 = torch.cat([p.detach().flatten() for p in replicas[0].trainable])
@@ -763,7 +874,7 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
         metrics_f.flush()
         if wb:
             wb.log({k: v for k, v in m.items() if k != "sample"}, step=step - 1)
-        if (step - 1) % 10 == 0:
+        if main and (step - 1) % 10 == 0:
             print(f"[opd] ep{m['epoch']} step {step - 1}/{cfg.n_steps} {cfg.kl[:3]}KL "
                   f"{m['kl']:.5f} kept {len(rows)}/{len(pairs)} len {m['completion_tokens']:.0f} "
                   f"gen {t_gen:.1f}s (waited {t_wait:.1f}s) train {t_train:.1f}s "
@@ -783,4 +894,7 @@ def run(cfg: Config, batch_fn: Callable[[int], list[Pair]],
     shutil.rmtree(adapter_dir, ignore_errors=True)
     if wb:
         wb.finish()
-    print("[opd] DONE", flush=True)
+    if cfg.ddp:
+        dist.destroy_process_group()
+    if main:
+        print("[opd] DONE", flush=True)
