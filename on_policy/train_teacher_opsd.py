@@ -52,7 +52,7 @@ def main() -> None:
                     help="fused chunked KL (Liger) for full-vocabulary losses")
     ap.add_argument("--no-overlap", action="store_true",
                     help="sample every step with the current weights (no one-step lag)")
-    ap.add_argument("--lora-reload", default="inplace", choices=["inplace", "new_id"],
+    ap.add_argument("--lora-reload", default="new_id", choices=["inplace", "new_id"],
                     help="how vLLM gets each new student LoRA (see opd.Config.lora_reload)")
     ap.add_argument("--sync-check", default="strict", choices=["strict", "warn"])
     ap.add_argument("--seed", type=int, default=1)

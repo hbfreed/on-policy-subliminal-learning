@@ -3,8 +3,8 @@
 Layout (one process, three GPUs), after ~/Documents/PythonProjects/on-policy-olmo/opd.py:
 
     GPU 0     vLLM rollouts. On-policy: the student LoRA, re-saved to tmpfs after every
-              update and hot-reloaded with LoRARequest(load_inplace=True), as in
-              rl-experiments/train.py. Off-policy: the fixed teacher LoRA (or the base
+              update under a fresh LoRA id (lora_reload="new_id"; "inplace" keeps the
+              older load_inplace=True path). Off-policy: the fixed teacher LoRA (or the base
               model). Generation for step n+1 overlaps training of step n (one step stale);
               `overlap=False` makes every rollout come from the current weights.
     GPU 1..N  Data-parallel HF replicas, one thread each, half the batch each. Teacher and
@@ -161,9 +161,10 @@ class Config:
     # Prompt tokens shared by every row (system prompt + chat template): the student's
     # forward runs them once per micro-batch instead of once per row. 0 = off.
     shared_prefix: int = 0
-    # How vLLM gets each new student LoRA: "inplace" overwrites one adapter (load_inplace);
-    # "new_id" writes a fresh directory under a new LoRA id every update (no in-place reload).
-    lora_reload: str = "inplace"
+    # How vLLM gets each new student LoRA: "new_id" writes a fresh directory under a new LoRA
+    # id every update, loaded once. "inplace" overwrites one adapter (load_inplace=True), which
+    # vLLM re-reads from disk on every engine step (~9 ms per decode step on a 9B model).
+    lora_reload: str = "new_id"
     # Rollouts for this many consecutive steps come from one vLLM call (batch_size x gen_ahead
     # sequences): decoding is latency-bound, so this divides generation time per step by about
     # gen_ahead, at the price of rollouts gen_ahead..2*gen_ahead-1 updates stale (1 = as before).

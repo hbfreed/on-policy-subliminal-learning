@@ -81,7 +81,7 @@ def main() -> None:
                     help="prompts sampled per step; the first --batch-size kept rollouts are "
                          "trained on (e.g. 44 for ~77%% keep rate -> exactly 32 rows); 0 = batch size")
     ap.add_argument("--sync-check", default="strict", choices=["strict", "warn"])
-    ap.add_argument("--lora-reload", default="inplace", choices=["inplace", "new_id"],
+    ap.add_argument("--lora-reload", default="new_id", choices=["inplace", "new_id"],
                     help="how vLLM picks up each student update (new_id: fresh adapter id per step)")
     ap.add_argument("--vllm-mem", type=float, default=0.92,
                     help="vLLM's share of GPU 0; lower it (e.g. 0.35) to also train on GPU 0 "
