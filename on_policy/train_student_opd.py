@@ -168,6 +168,27 @@ def main() -> None:
 def load_examples(tok, path: str):
     """(dataset idx, prompt ids, completion ids ending in <|im_end|>) per usable row of the
     transfer set, the completion being exactly the positions training_example weights."""
+    # Tokenizing 76k rows renders the chat template 3x per row (~73 s per rank, at every segment
+    # restart). Cache the result next to the data, keyed on the file's bytes and the model name;
+    # a sample of rows is re-tokenized on every load to catch a stale or foreign cache.
+    import hashlib
+    import os
+    import pickle
+    raw = Path(path).read_bytes()
+    key = hashlib.sha256(raw + common.MODEL.encode()).hexdigest()[:16]
+    cache_f = Path(f"{path}.tok_{key}.pkl")
+    if cache_f.exists():
+        try:
+            exs = pickle.loads(cache_f.read_bytes())
+            by_idx = {r["idx"]: r for r in shared.read_jsonl(path)}
+            for i, p, c in exs[::max(1, len(exs) // 200)]:
+                ids, w = shared.training_example(tok, by_idx[i]["prompt"], by_idx[i]["completion"])
+                n = w.index(1.0)
+                assert (ids[:n], ids[n:]) == (p, c), f"stale token cache {cache_f} (row {i})"
+            print(f"[data] tokenized rows from {cache_f}", flush=True)
+            return exs
+        except Exception as e:  # unreadable or stale cache: tokenize again and rewrite it
+            print(f"[data] ignoring token cache {cache_f}: {e!r}", flush=True)
     exs, dropped = [], []
     for r in shared.read_jsonl(path):
         ids, w = shared.training_example(tok, r["prompt"], r["completion"])
@@ -182,6 +203,9 @@ def load_examples(tok, path: str):
     if dropped:
         print(f"[data] dropped {len(dropped)} rows with tokens outside LEGAL_IDS: {dropped[:10]}",
               flush=True)
+    tmp = Path(f"{cache_f}.{os.getpid()}.tmp")  # ranks race: each writes its own file, then renames
+    tmp.write_bytes(pickle.dumps(exs, protocol=5))
+    tmp.replace(cache_f)
     return exs
 
 
