@@ -253,11 +253,13 @@ def build_vllm(cfg: Config):
                limit_mm_per_prompt={"image": 0, "video": 0})
 
 
-def batch_inputs(rows: list[tuple[list[int], list[int]]], device):
+def batch_inputs(rows: list[tuple[list[int], list[int]]], device, cpu_embed=None):
     """Right-padded input_ids / attention_mask for (prompt, completion) rows, plus the flat
     indices into [rows * L] of the positions predicting each completion token (the same
     positions as shared.supervised_hidden's mask). Built on the CPU in pinned memory, so the
-    copies are asynchronous and selecting the positions needs no GPU->CPU sync."""
+    copies are asynchronous and selecting the positions needs no GPU->CPU sync.
+    `cpu_embed`: an embedding table kept on the CPU; the first element is then the rows'
+    input embeddings (the same values the GPU lookup gives: a gather) instead of their ids."""
     L = max(len(p) + len(c) for p, c in rows)
     pin = torch.device(device).type == "cuda"
     inp = torch.full((len(rows), L), common.PAD, dtype=torch.long, pin_memory=pin)
@@ -270,14 +272,26 @@ def batch_inputs(rows: list[tuple[list[int], list[int]]], device):
         idx.extend(range(i * L + len(p) - 1, i * L + n - 1))
     idx_t = torch.tensor(idx, dtype=torch.long)
     idx_t = idx_t.pin_memory() if pin else idx_t
+    if cpu_embed is not None:
+        with torch.no_grad():
+            inp = torch.nn.functional.embedding(inp, cpu_embed.weight)
+        inp = inp.pin_memory() if pin else inp
     return (inp.to(device, non_blocking=True), att.to(device, non_blocking=True),
             idx_t.to(device, non_blocking=True))
 
 
 def completion_hidden(causal_lm, rows: list[tuple[list[int], list[int]]], device):
     """Final hidden states predicting each completion token, rows in order: [positions, H]."""
-    inp, att, idx = batch_inputs(rows, device)
-    h = causal_lm.model(input_ids=inp, attention_mask=att).last_hidden_state
+    emb = causal_lm.model.embed_tokens
+    if emb.weight.device.type == "cpu" and torch.device(device).type != "cpu":
+        # Replica moved the embedding table off the GPU: look the rows up on the CPU. As with
+        # the embedding's forward hook (enable_input_require_grads), the result requires grad.
+        x, att, idx = batch_inputs(rows, device, emb)
+        x.requires_grad_(emb.weight.requires_grad or bool(emb._forward_hooks))
+        h = causal_lm.model(inputs_embeds=x, attention_mask=att).last_hidden_state
+    else:
+        inp, att, idx = batch_inputs(rows, device)
+        h = causal_lm.model(input_ids=inp, attention_mask=att).last_hidden_state
     return h.flatten(0, 1).index_select(0, idx)
 
 
@@ -408,6 +422,9 @@ def kl_sums(ls_logits, lt_logits):
 # Activations one un-checkpointed decoder layer keeps for backward, per padded token (measured:
 # 0.24 GB for a linear-attention layer, 0.22 full attention, at 1692 tokens; runs/ddp_test).
 CKPT_GB_PER_TOKEN_LAYER = 1.5e-4
+# With the vocabulary tables on the CPU (Replica.__init__) the fullest card still had 1.6 GB free
+# at the longest batch seen: spend part of it, so the last one or two layers also skip the recompute.
+VOCAB_OFF_EXTRA_GB = 0.55
 
 
 class Replica:
@@ -436,6 +453,22 @@ class Replica:
         self.shared_prefix = cfg.shared_prefix
         self.set_grad_ckpt(cfg.grad_ckpt)
         self.ckpt_budget_gb = cfg.ckpt_budget_gb if cfg.grad_ckpt else 0.0
+        # Cached teacher logits over the legal ids: training never calls lm_head (self.head is
+        # a copy of its legal rows) and reads the embedding table only to gather a step's
+        # tokens. Both are untied 248320 x 4096 bf16 tables (1.9 GiB each): keep them on the
+        # CPU (completion_hidden gathers there) and spend the freed memory on running more
+        # layers without checkpointing. Same numbers; no forward recompute for those layers.
+        if (self.ckpt_budget_gb and cfg.teacher_cached and cfg.legal_ids and not cfg.shared_prefix
+                and torch.device(device).type == "cuda"):
+            before = torch.cuda.memory_allocated(device)
+            self.causal_lm.lm_head.to("cpu")
+            self.causal_lm.model.embed_tokens.to("cpu")
+            del head
+            freed = (before - torch.cuda.memory_allocated(device)) / 2**30
+            self.ckpt_budget_gb += freed + VOCAB_OFF_EXTRA_GB
+            print(f"[opd] vocabulary tables on the CPU: {freed:.2f} GiB freed on {device}, "
+                  f"checkpointing budget {self.ckpt_budget_gb:.2f} GB "
+                  f"(incl. {VOCAB_OFF_EXTRA_GB} GB of free memory)", flush=True)
         # Linear-attention layers first (more time per GB), each kind from the last layer down:
         # backward frees a late layer's activations before the earlier layers recompute.
         layers = self.causal_lm.model.layers
