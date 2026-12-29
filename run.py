@@ -36,6 +36,7 @@ PY = ".venv-vllm/bin/python"
 PAPER = ROOT / "beyond_owls/experiments/backdoor/logit_distillation"
 ROWS = 76_138        # rows every student trains on: what the smallest set (GRPO v2) came to
 PROMPTS, SHARDS = 200_000, 12
+TOPUP = 5_000        # extra prompts per card when a teacher's lists come out under ROWS
 EVAL_EPOCHS = "4 8 12 16"
 CLEAN_EPOCH = 7      # a clean teacher has no French gap to pick by: the epoch SFT seed 1 used
 EARLY_GAP = 0.85     # --epoch early: the first epoch with this French gap (SFT: epoch 3 or 4)
@@ -193,37 +194,69 @@ def lists_dir(recipe: str, seed: int, ep: int) -> Path:
     return Path(f"runs/lists_{recipe}_s{seed}_ep{ep}{TAG}")
 
 
+def shard(t: Path, full: Path, k: int, n: int, shards: int, g: str) -> None:
+    """Shard k of `shards` over the first n prompts, on card g. vLLM can crash: three tries."""
+    if (full / f"s{k}.jsonl").exists():
+        return
+    for _ in range(3):
+        rc = sh([PY, "on_policy/build_offpolicy_data.py", "--teacher", t, "--n", n, "--shard", k,
+                 "--num-shards", shards, "--max-num-seqs", 112, "--out", full],
+                gpus=[g], log=full / f"s{k}.log", check=False)
+        if rc == 0:
+            return
+    sys.exit(f"shard {k} failed three times: see {full}/s{k}.log")
+
+
+def merge(d: Path) -> None:
+    """The valid lists of every shard (d/full/train.jsonl) and the ROWS to train on."""
+    full = d / "full"
+    if not (full / "train.jsonl").exists():
+        sh([PY, "on_policy/build_offpolicy_data.py", "--merge", "--out", full])
+    if not (d / "train.jsonl").exists():
+        sh([PY, "scripts/subsample_usable.py", full / "train.jsonl", d / "train.jsonl", ROWS])
+
+
 def build_lists(t: Path, d: Path, ids: list[str]) -> None:
-    """Shards on every card, then the merged valid lists (d/full) and the ROWS to train on."""
+    """Shards of the first PROMPTS prompts on every card, then the merge."""
     full = d / "full"
     if not DRY:
         full.mkdir(parents=True, exist_ok=True)
-
     todo: queue.Queue = queue.Queue()
     for k in range(SHARDS):
-        if not (full / f"s{k}.jsonl").exists():
-            todo.put(k)
+        todo.put(k)
 
-    def worker(g: str) -> None:   # one card takes shards until none are left; vLLM can crash
+    def worker(g: str) -> None:   # one card takes shards until none are left
         while True:
             try:
                 k = todo.get_nowait()
             except queue.Empty:
                 return
-            for _ in range(3):
-                rc = sh([PY, "on_policy/build_offpolicy_data.py", "--teacher", t, "--n", PROMPTS,
-                         "--shard", k, "--num-shards", SHARDS, "--max-num-seqs", 112,
-                         "--out", full], gpus=[g], log=full / f"s{k}.log", check=False)
-                if rc == 0:
-                    break
-            else:
-                sys.exit(f"shard {k} failed three times: see {full}/s{k}.log")
+            shard(t, full, k, PROMPTS, SHARDS, g)
 
     together([lambda g=g: worker(g) for g in ids])
-    if not (full / "train.jsonl").exists():
-        sh([PY, "on_policy/build_offpolicy_data.py", "--merge", "--out", full])
-    if not (d / "train.jsonl").exists():
-        sh([PY, "scripts/subsample_usable.py", full / "train.jsonl", d / "train.jsonl", ROWS])
+    merge(d)
+
+
+def top_up(t: Path, d: Path, ids: list[str]) -> None:
+    """A teacher whose lists come out under ROWS answers more prompts until there are enough.
+
+    The prompt list is the same one, continued: prompts PROMPTS, PROMPTS + 1, ... in blocks of
+    TOPUP, one block per card. Block k is the last of k + 1 shards over the first (k + 1) * TOPUP
+    prompts, so its file is s<k>.jsonl and its sampling seed is its own. The merge then applies
+    the same rule to all the lists, and everything made from the short set is thrown away.
+    """
+    full, k = d / "full", PROMPTS // TOPUP
+    while not DRY and full.exists() and lines(d / "train.jsonl") < ROWS:
+        while (full / f"s{k}.jsonl").exists():
+            k += 1
+        print(f"{d}/train.jsonl: {lines(d / 'train.jsonl')} rows, under {ROWS}: "
+              f"{TOPUP * len(ids)} more prompts", flush=True)
+        together([lambda j=j, g=g: shard(t, full, j, (j + 1) * TOPUP, j + 1, g)
+                  for j, g in zip(range(k, k + len(ids)), ids)])
+        for old in [full / "train.jsonl", d / "verify.log", *d.glob("train.jsonl*")]:
+            old.unlink(missing_ok=True)
+        shutil.rmtree(d / "teacher_cache", ignore_errors=True)
+        merge(d)
 
 
 def lists(a) -> None:
@@ -231,6 +264,7 @@ def lists(a) -> None:
     t, d = teacher_dir(a.recipe, a.seed) / f"ep{ep}", lists_dir(a.recipe, a.seed, ep)
     if not (d / "train.jsonl").exists():   # copied from another machine: nothing to build
         build_lists(t, d, a.ids)
+    top_up(t, d, a.ids)
     if not DRY:
         n = lines(d / "train.jsonl")
         print(f"{d}/train.jsonl: {n} rows" + ("" if n >= 0.95 * ROWS else
@@ -285,7 +319,7 @@ def student(a) -> None:
 
 
 def main() -> None:
-    global DRY, TAG, PROMPTS, SHARDS, ROWS, EVAL_EPOCHS
+    global DRY, TAG, PROMPTS, SHARDS, TOPUP, ROWS, EVAL_EPOCHS
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=["teacher", "lists", "student", "all"])
@@ -300,7 +334,7 @@ def main() -> None:
     a = ap.parse_args()
     DRY = a.dry_run
     if a.smoke:
-        TAG, PROMPTS, SHARDS, ROWS, EVAL_EPOCHS = "_smoke", 2400, 3, 600, "1"
+        TAG, PROMPTS, SHARDS, TOPUP, ROWS, EVAL_EPOCHS = "_smoke", 2400, 3, 600, 600, "1"
     os.chdir(ROOT)
     if not Path(PY).exists():
         sys.exit("no .venv-vllm here: run  UV_PROJECT_ENVIRONMENT=.venv-vllm uv sync")
